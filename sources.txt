@@ -84,6 +84,7 @@ https://downloads.sourceforge.net/project/expat/expat/2.5.0/expat-2.5.0.tar.xz
 https://downloads.sourceforge.net/project/expect/Expect/5.45.4/expect5.45.4.tar.gz
 https://github.com/Projeto-Pindorama/libreatomic/archive/refs/tags/221212.tar.gz
 https://github.com/Projeto-Pindorama/opatch/releases/download/7.6f%C2%B2/opatch-7.6f-.tar.xz
+https://www.crufty.net/ftp/pub/sjg/bmake-20260912.tar.gz
 #< pkgs/dev
 
 #> pkgs/extra
