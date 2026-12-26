@@ -1,0 +1,384 @@
+diff --git Makefile Makefile
+index 3ad88b35..66a1b962 100644
+--- Makefile
++++ Makefile
+@@ -44,7 +44,7 @@ LIBCC = -lgcc
+ CPPFLAGS =
+ CFLAGS =
+ CFLAGS_AUTO = -Os -pipe
+-CFLAGS_C99FSE = -std=c99 -ffreestanding -nostdinc 
++CFLAGS_C99FSE = -std=c99 -ffreestanding -nostdinc
+ 
+ CFLAGS_ALL = $(CFLAGS_C99FSE)
+ CFLAGS_ALL += -D_XOPEN_SOURCE=700 -I$(srcdir)/arch/$(ARCH) -I$(srcdir)/arch/generic -Iobj/src/internal -I$(srcdir)/src/include -I$(srcdir)/src/internal -Iobj/include -I$(srcdir)/include
+@@ -78,6 +78,53 @@ LDSO_PATHNAME = $(syslibdir)/ld-musl-$(ARCH)$(SUBARCH).so.1
+ -include config.mak
+ -include $(srcdir)/arch/$(ARCH)/arch.mak
+ 
++# Special configuration for an alternative malloc,
++# after MALLOC_DIR have been redefined per config.mak.
++ifneq (mallocng,$(MALLOC_DIR))
++# If we're using an alternative malloc, we may remove
++# mallocng files from the source list.
++TO_BE_REMOVED = $(addprefix $(srcdir)/src/string/, strdup.c strndup.c) \
++	$(addprefix $(srcdir)/src/malloc/, realloc.c memalign.c calloc.c \
++		lite_malloc.c free.c posix_memalign.c reallocarray.c) \
++	$(addprefix $(srcdir)/src/legacy/, valloc.c)
++BASE_SRCS := $(filter-out $(TO_BE_REMOVED), $(BASE_SRCS))
++ifeq (mimalloc,$(MALLOC_DIR))
++CPPFLAGS += -DMI_LIBC_BUILD
++MI_DIR ?= $(addprefix $(srcdir)/, src/malloc/$(MALLOC_DIR))
++# Remove any C sources for mimalloc that may
++# have been indexed by gmake before:
++TO_BE_REMOVED = $(wildcard $(MI_DIR)/*.c)
++BASE_SRCS := $(sort $(filter-out $(TO_BE_REMOVED), $(BASE_SRCS)) \
++	     $(addprefix $(MI_DIR)/, cola.c))
++# taks note: apparently we're ignoring completely
++# mimalloc's build system and building it "by hand"?
++# Instead of configuring with CMake, the configuration
++# will come in a file that includes static.c,
++# mimalloc main C file. Well, Chimera Linux's method
++# all over again.
++obj/src/malloc/mimalloc/%.o obj/src/malloc/mimalloc/%.lo: CFLAGS_ALL += -std=gnu11 \
++	$(CFLAGS) -isystem $(shell $(CC) -print-file-name=include) \
++	-I$(MI_DIR)/include -I$(MI_DIR)/src
++else
++# Generic code for adding all the .c files
++# inside the MALLOC_DIR in BASE_SRCS.
++# Some other implementations may need further
++# modifications, just as we needed to do with
++# mimalloc...
++MALLOC_SRCS = $(wildcard $(srcdir)/src/malloc/$(MALLOC_DIR)/*.c)
++BASE_SRCS := $(sort $(BASE_SRCS) $(MALLOC_SRCS))
++endif
++endif
++
++# According to the Chimera Linux cports,
++# memcpy/memmove x86_64 assembly implementations
++# are slower than the C ones; for that reason,
++# using them will be optional.
++ifneq ($(and $(filter x86_64,$(ARCH)),$(if $(USE_ASM_MEMCPY_ON_x86_64),,true)),)
++ARCH_SRCS := $(filter-out $(addprefix $(srcdir)/src/string/x86_64/, \
++	     memcpy.s memmove.s), $(ARCH_SRCS))
++endif
++
+ ifeq ($(ARCH),)
+ 
+ all:
+@@ -115,6 +162,13 @@ obj/crt/rcrt1.o: $(srcdir)/ldso/dlstart.c
+ 
+ obj/crt/Scrt1.o obj/crt/rcrt1.o: CFLAGS_ALL += -fPIC
+ 
++ifneq (mallocng,$(MALLOC_DIR))
++# taks note: In case of using mimalloc, this
++# was already dealt with above. :^)
++obj/src/malloc/calloc.lo: CFLAGS_ALL += -DLIBC_CALLOC_EXTERNAL
++obj/src/malloc/libc_calloc.lo: CFLAGS_ALL += -DLIBC_CALLOC_EXTERNAL
++endif
++
+ OPTIMIZE_SRCS = $(wildcard $(OPTIMIZE_GLOBS:%=$(srcdir)/src/%))
+ $(OPTIMIZE_SRCS:$(srcdir)/%.c=obj/%.o) $(OPTIMIZE_SRCS:$(srcdir)/%.c=obj/%.lo): CFLAGS += -O3
+ 
+diff --git configure configure
+index bc9fbe48..70bafed8 100755
+--- configure
++++ configure
+@@ -34,6 +34,7 @@ Optional features:
+   --enable-wrapper=...    build given musl toolchain wrapper [auto]
+   --disable-shared        inhibit building shared library [enabled]
+   --disable-static        inhibit building static library [enabled]
++  --use-asm-memcpy        use the ASM impl. for memcpy on x86_64 (slower) [disabled]
+ 
+ Optional packages:
+   --with-malloc=...       choose malloc implementation [mallocng]
+@@ -172,6 +173,7 @@ case "$arg" in
+ --disable-wrapper|--enable-wrapper=no) wrapper=no ;;
+ --enable-gcc-wrapper|--enable-gcc-wrapper=yes) wrapper=yes ; gcc_wrapper=yes ;;
+ --disable-gcc-wrapper|--enable-gcc-wrapper=no) wrapper=no ;;
++--use-asm-memcpy) use_asm_memcpy_on_x86_64=true ;;
+ --with-malloc=*) malloc_dir=${arg#*=} ;;
+ --enable-*|--disable-*|--with-*|--without-*|--*dir=*) ;;
+ --host=*|--target=*) target=${arg#*=} ;;
+@@ -831,6 +833,7 @@ TOOL_LIBS = $tool_libs
+ ADD_CFI = $ADD_CFI
+ MALLOC_DIR = $malloc_dir
+ EOF
++test "x$use_asm_memcpy_on_x86_64" = xtrue && echo 'USE_ASM_MEMCPY_ON_x86_64=1'
+ test "x$static" = xno && echo "STATIC_LIBS ="
+ test "x$shared" = xno && echo "SHARED_LIBS ="
+ test "x$cc_family" = xgcc && echo 'WRAPCC_GCC = $(CC)'
+diff --git ldso/dynlink.c ldso/dynlink.c
+index 715948f4..439c54a4 100644
+--- ldso/dynlink.c
++++ ldso/dynlink.c
+@@ -1326,7 +1326,7 @@ static void extend_bfs_deps(struct dso *p)
+ 		struct dso *dep = p->deps[i];
+ 		for (j=cnt=0; j<dep->ndeps_direct; j++)
+ 			if (!dep->deps[j]->mark) cnt++;
+-		tmp = no_realloc ? 
++		tmp = no_realloc ?
+ 			malloc(sizeof(*tmp) * (ndeps_all+cnt+1)) :
+ 			realloc(p->deps, sizeof(*tmp) * (ndeps_all+cnt+1));
+ 		if (!tmp) {
+@@ -1587,7 +1587,7 @@ static void do_init_fini(struct dso **queue)
+ 		if (p->ctor_visitor || p->constructed)
+ 			continue;
+ 		p->ctor_visitor = self;
+-		
++
+ 		decode_vec(p->dynv, dyn, DYN_CNT);
+ 		if (dyn[0] & ((1<<DT_FINI) | (1<<DT_FINI_ARRAY))) {
+ 			p->fini_next = fini_head;
+@@ -1698,7 +1698,7 @@ static void install_new_tls(void)
+  * following stage 2 and stage 3 functions via primitive symbolic lookup
+  * since it does not have access to their addresses to begin with. */
+ 
+-/* Stage 2 of the dynamic linker is called after relative relocations 
++/* Stage 2 of the dynamic linker is called after relative relocations
+  * have been processed. It can make function calls to static functions
+  * and access string literals and static data, but cannot use extern
+  * symbols. Its job is to perform symbolic relocations on the dynamic
+@@ -1826,6 +1826,11 @@ void __dls3(size_t *sp, size_t *auxv)
+ 	/* Activate error handler function */
+ 	error = error_impl;
+ 
++#ifdef MI_LIBC_BUILD
++	/* Here we can initialize the allocator */
++	__malloc_init();
++#endif
++
+ 	/* If the main program was already loaded by the kernel,
+ 	 * AT_PHDR will point to some location other than the dynamic
+ 	 * linker's program headers. */
+@@ -2029,9 +2034,21 @@ void __dls3(size_t *sp, size_t *auxv)
+ 	/* Actual copying to new TLS needs to happen after relocations,
+ 	 * since the TLS images might have contained relocated addresses. */
+ 	if (initial_tls != builtin_tls) {
++#ifdef MI_LIBC_BUILD
++		pthread_t otls = __pthread_self();
++		pthread_t ns = __copy_tls(initial_tls);
++		if (__init_tp(ns) < 0) {
++			a_crash();
++		}
++		ns->tsd = otls->tsd;
++		ns->tsd_used = otls->tsd_used;
++		for (i = 0; i < 3; i++)
++			ns->malloc_tls[i] = otls->malloc_tls[i];
++#else
+ 		if (__init_tp(__copy_tls(initial_tls)) < 0) {
+ 			a_crash();
+ 		}
++#endif
+ 	} else {
+ 		size_t tmp_tls_size = libc.tls_size;
+ 		pthread_t self = __pthread_self();
+diff --git src/env/__init_tls.c src/env/__init_tls.c
+index a93141ed..f6b6e007 100644
+--- src/env/__init_tls.c
++++ src/env/__init_tls.c
+@@ -24,6 +24,9 @@ int __init_tp(void *p)
+ 	td->robust_list.head = &td->robust_list.head;
+ 	td->sysinfo = __sysinfo;
+ 	td->next = td->prev = td;
++#ifdef MI_LIBC_BUILD
++	td->malloc_tls[2] = td;
++#endif
+ 	return 0;
+ }
+ 
+@@ -86,6 +89,7 @@ static void static_init_tls(size_t *aux)
+ 	Phdr *phdr, *tls_phdr=0;
+ 	size_t base = 0;
+ 	void *mem;
++	pthread_t self;
+ 
+ 	for (p=(void *)aux[AT_PHDR],n=aux[AT_PHNUM]; n; n--,p+=aux[AT_PHENT]) {
+ 		phdr = (void *)p;
+@@ -146,8 +150,14 @@ static void static_init_tls(size_t *aux)
+ 	}
+ 
+ 	/* Failure to initialize thread pointer is always fatal. */
+-	if (__init_tp(__copy_tls(mem)) < 0)
++	self = __copy_tls(mem);
++	if (__init_tp(self) < 0)
+ 		a_crash();
++
++#ifdef MI_LIBC_BUILD
++	/* Initialize malloc. */
++	__malloc_init();
++#endif
+ }
+ 
+ weak_alias(static_init_tls, __init_tls);
+diff --git src/env/__libc_start_main.c src/env/__libc_start_main.c
+index c5b277bd..597a958c 100644
+--- src/env/__libc_start_main.c
++++ src/env/__libc_start_main.c
+@@ -9,6 +9,9 @@
+ 
+ static void dummy(void) {}
+ weak_alias(dummy, _init);
++#ifdef MI_LIBC_BUILD
++weak_alias(dummy, __malloc_init);
++#endif
+ 
+ extern weak hidden void (*const __init_array_start)(void), (*const __init_array_end)(void);
+ 
+@@ -38,6 +41,9 @@ void __init_libc(char **envp, char *pn)
+ 
+ 	__init_tls(aux);
+ 	__init_ssp((void *)aux[AT_RANDOM]);
++#ifdef MI_LIBC_BUILD
++	__malloc_init();
++#endif
+ 
+ 	if (aux[AT_UID]==aux[AT_EUID] && aux[AT_GID]==aux[AT_EGID]
+ 		&& !aux[AT_SECURE]) return;
+diff --git src/internal/pthread_impl.h src/internal/pthread_impl.h
+index de2b9d8b..e1748927 100644
+--- src/internal/pthread_impl.h
++++ src/internal/pthread_impl.h
+@@ -58,6 +58,9 @@ struct pthread {
+ 	volatile int killlock[1];
+ 	char *dlerror_buf;
+ 	void *stdio_locks;
++#ifdef MI_LIBC_BUILD
++	void *malloc_tls[3];
++#endif
+ 
+ 	/* Part 3 -- the positions of these fields relative to
+ 	 * the end of the structure is external and internal ABI. */
+@@ -187,6 +190,10 @@ hidden void __tl_lock(void);
+ hidden void __tl_unlock(void);
+ hidden void __tl_sync(pthread_t);
+ 
++#ifdef MI_LIBC_BUILD
++hidden void __malloc_init(void);
++#endif
++
+ extern hidden volatile int __thread_list_lock;
+ 
+ extern hidden volatile int __abort_lock[1];
+diff --git src/malloc/calloc.c src/malloc/calloc.c
+index bf6bddca..6aa482c6 100644
+--- src/malloc/calloc.c
++++ src/malloc/calloc.c
+@@ -32,6 +32,10 @@ weak_alias(allzerop, __malloc_allzerop);
+ 
+ void *calloc(size_t m, size_t n)
+ {
++#ifdef LIBC_CALLOC_EXTERNAL
++	if (!__malloc_replaced)
++		return __libc_calloc(m, n);
++#endif
+ 	if (n && m > (size_t)-1/n) {
+ 		errno = ENOMEM;
+ 		return 0;
+diff --git src/malloc/libc_calloc.c src/malloc/libc_calloc.c
+index d25eabea..1049a172 100644
+--- src/malloc/libc_calloc.c
++++ src/malloc/libc_calloc.c
+@@ -1,4 +1,6 @@
++#ifndef LIBC_CALLOC_EXTERNAL
+ #define calloc __libc_calloc
+ #define malloc __libc_malloc
+ 
+ #include "calloc.c"
++#endif
+diff --git src/malloc/mallocng/malloc.c src/malloc/mallocng/malloc.c
+index d695ab8e..963d19a5 100644
+--- src/malloc/mallocng/malloc.c
++++ src/malloc/mallocng/malloc.c
+@@ -7,6 +7,14 @@
+ 
+ #include "meta.h"
+ 
++/*
++ * From the original patches.
++ * Would be needed if we hadn't enclosed
++ * mimalloc-specific code inside #ifdef's
++ *
++ * hidden void * const __malloc_tls_default = NULL;
++ */
++
+ LOCK_OBJ_DEF;
+ 
+ const uint16_t size_classes[] = {
+diff --git src/malloc/mimalloc/.e src/malloc/mimalloc/.e
+new file mode 100644
+index 00000000..e69de29b
+diff --git src/malloc/mimalloc/cola.c src/malloc/mimalloc/cola.c
+new file mode 100644
+index 00000000..89989198
+--- /dev/null
++++ src/malloc/mimalloc/cola.c
+@@ -0,0 +1,50 @@
++/*
++ * Some glue for mimalloc on musl.
++ * Originally made by Nina Kolesová (q66) as a single file for mimalloc.
++ * Adapted for musl 1.2.6 by Luiz Antônio Rangel (takusuman) and
++ * posteriorly corrected by Daan Leijen (daanx).
++ */
++
++#pragma GCC diagnostic push
++#pragma GCC diagnostic ignored "-Wunused-function"
++
++#include <unistd.h> /* For the syscall macro. */
++#include "dynlink.h"
++#include "pthread_impl.h"
++
++/*
++ * Configuration for mimalloc, since we're
++ * steam-rolling over its build system.
++ */
++#define MI_LIBC_MUSL                1
++#define MI_TLS_MODEL_FIXED          1
++#define MI_PRIM_THREAD_POINTER()    ((void**)__pthread_self())
++#define MI_TLS_MODEL_FIXED_DEFAULT  ((int)(offsetof(struct pthread, malloc_tls) / sizeof(void*)))
++#define MI_TLS_MODEL_FIXED_CACHED   (MI_TLS_MODEL_FIXED_DEFAULT + 1)
++#define MI_PRIM_THREAD_ID()         ((size_t)__pthread_self()->malloc_tls[2])
++#define MI_PRIM_HAS_PROCESS_ATTACH  1       /* we call _mi_auto_process_init ourselves */
++#define MI_NO_GETENV		    1
++#define MI_MALLOC_OVERRIDE          1       /* provides malloc, free, ..., and __libc_malloc etc. */
++#define MI_ENV_PREFIX               "MUSL"  /* read options as MUSL_MIMALLOC_<option> */
++#define MI_DEBUG  0 /* Disable debug explicitally, since,
++		     *  per default, it has MI_DEBUG=2 */
++
++/*
++ * Boilerplate for internal functions that
++ * won't be easily overriden per an
++ * external application.
++ */
++#define madvise	__madvise
++#define mmap		__mmap
++#define munmap		__munmap
++#define mprotect	__mprotect
++
++/* Pull mimalloc's own source. */
++#include "static.c"
++
++void __malloc_init(void) {
++	_mi_auto_process_init();
++}
++
++/* we have no way to implement this AFAICT */
++void __malloc_donate(char *a, char *b) { (void)a; (void)b; }
+diff --git src/thread/pthread_create.c src/thread/pthread_create.c
+index 087f6206..b92f257b 100644
+--- src/thread/pthread_create.c
++++ src/thread/pthread_create.c
+@@ -319,6 +319,9 @@ int __pthread_create(pthread_t *restrict res, const pthread_attr_t *restrict att
+ 	new->self = new;
+ 	new->tsd = (void *)tsd;
+ 	new->locale = &libc.global_locale;
++#ifdef MI_LIBC_BUILD
++	new->malloc_tls[2] = new;
++#endif
+ 	if (attr._a_detach) {
+ 		new->detach_state = DT_DETACHED;
+ 	} else {
+@@ -395,3 +398,4 @@ fail:
+ 
+ weak_alias(__pthread_exit, pthread_exit);
+ weak_alias(__pthread_create, pthread_create);
++weak_alias(dummy_0, __malloc_init);
